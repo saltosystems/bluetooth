@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -293,6 +294,7 @@ type Device struct {
 	session                       *genericattributeprofile.GattSession
 	connectionStatusListenerToken foundation.EventRegistrationToken
 	connectionStatusListener      *foundation.TypedEventHandler
+	disconnectOnce                *sync.Once
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
@@ -365,8 +367,9 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		Address: address,
 
-		device:  bleDevice,
-		session: newSession,
+		device:         bleDevice,
+		session:        newSession,
+		disconnectOnce: &sync.Once{},
 	}
 
 	// https://learn.microsoft.com/es-es/uwp/api/windows.devices.bluetooth.bluetoothledevice.connectionstatuschanged?view=winrt-26100
@@ -377,13 +380,26 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		"cinterface(IInspectable)", // object
 	)
 
+	var token foundation.EventRegistrationToken
+
 	handler := foundation.NewTypedEventHandler(ole.NewGUID(connectionStatusChangedGUID), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
+		// If this device's context is already cancelled, it means Disconnect()
+		// was already called. Ignore this event — it's either a duplicate or
+		// a stale handler from a previous connection.
+		select {
+		case <-device.ctx.Done():
+			return
+		default:
+		}
+
 		status, err := bleDevice.GetConnectionStatus()
 		if err != nil {
 			return
 		}
+
 		if status == bluetooth.BluetoothConnectionStatusDisconnected {
-			device.Disconnect()
+			_ = bleDevice.RemoveConnectionStatusChanged(token)
+			go device.Disconnect()
 		}
 
 		if a.connectHandler != nil {
@@ -391,7 +407,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		}
 	})
 
-	token, err := device.device.AddConnectionStatusChanged(handler)
+	token, err = device.device.AddConnectionStatusChanged(handler)
 
 	device.connectionStatusListenerToken = token
 	device.connectionStatusListener = handler
@@ -407,24 +423,26 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 // Disconnect from the BLE device. This method is non-blocking and does not
 // wait until the connection is fully gone.
 func (d Device) Disconnect() error {
+	_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
+	if d.connectionStatusListener != nil {
+		d.connectionStatusListener.Release()
+	}
+
 	defer d.device.Release()
 	defer d.session.Release()
-	if d.connectionStatusListener != nil {
-		defer d.connectionStatusListener.Release()
-	}
 
 	d.cancel()
 
 	if err := d.session.Close(); err != nil {
 		return err
 	}
-
-	_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
-
 	if err := d.device.Close(); err != nil {
 		return err
 	}
 
+	if DefaultAdapter.connectHandler != nil {
+		DefaultAdapter.connectHandler(d, false)
+	}
 	return nil
 }
 
