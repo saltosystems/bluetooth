@@ -405,7 +405,28 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 
 // EnableNotifications enables notifications or indicate in the Client Characteristic
 // Configuration Descriptor (CCCD). And it favors Notify over Indicate.
+// Passing a nil callback disables notifications by writing ValueNone to the CCCD.
 func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) error {
+	if callback == nil {
+		writeOp, err := c.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(
+			genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValueNone,
+		)
+		if err != nil {
+			return err
+		}
+		if err := awaitAsyncOperation(writeOp, genericattributeprofile.SignatureGattCommunicationStatus); err != nil {
+			return err
+		}
+		res, err := writeOp.GetResults()
+		if err != nil {
+			return err
+		}
+		if genericattributeprofile.GattCommunicationStatus(uintptr(res)) != genericattributeprofile.GattCommunicationStatusSuccess {
+			return errEnableNotificationsFailed
+		}
+		return nil
+	}
+
 	var err error
 	if c.properties&genericattributeprofile.GattCharacteristicPropertiesNotify != 0 {
 		err = c.EnableNotificationsWithMode(NotificationModeNotify, callback)
